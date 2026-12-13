@@ -138,8 +138,26 @@ function mapAuthErrorToIndonesian(err: unknown): string {
   return message || 'Gagal masuk dengan akun Google.';
 }
 
+function isGisReady(): boolean {
+  return Boolean(typeof window !== 'undefined' && (window as any).google?.accounts?.oauth2);
+}
+
+function isFirebasePopupLikelyAuthorizedDomain(): boolean {
+  if (typeof window === 'undefined') return true;
+  const host = window.location.hostname.toLowerCase();
+  const authDomain = (firebaseConfig as { authDomain?: string }).authDomain?.toLowerCase() || '';
+  return (
+    host === 'localhost' ||
+    host === '127.0.0.1' ||
+    (Boolean(authDomain) && host === authDomain) ||
+    host.endsWith('.firebaseapp.com') ||
+    host.endsWith('.web.app') ||
+    host.endsWith('.run.app')
+  );
+}
+
 async function ensureGisScriptLoaded(): Promise<void> {
-  if ((window as any).google?.accounts?.oauth2) return;
+  if (isGisReady()) return;
   await new Promise<void>((resolve, reject) => {
     const existing = document.querySelector(
       'script[src="https://accounts.google.com/gsi/client"]'
@@ -147,10 +165,10 @@ async function ensureGisScriptLoaded(): Promise<void> {
     if (existing) {
       let elapsed = 0;
       const timer = window.setInterval(() => {
-        if ((window as any).google?.accounts?.oauth2) {
+        if (isGisReady()) {
           window.clearInterval(timer);
           resolve();
-        } else if (elapsed >= 6000) {
+        } else if (elapsed >= 10000) {
           window.clearInterval(timer);
           reject(new Error('Skrip Google Identity Services gagal dimuat.'));
         }
@@ -169,6 +187,13 @@ async function ensureGisScriptLoaded(): Promise<void> {
   });
 }
 
+// Preload GIS script immediately so button clicks trigger requestAccessToken synchronously
+if (typeof window !== 'undefined') {
+  void ensureGisScriptLoaded().catch(() => {
+    // Will retry on explicit user click
+  });
+}
+
 export async function googleGisSignIn(loginHint?: string): Promise<{
   profile: AuthProfile;
   accessToken: string;
@@ -178,7 +203,10 @@ export async function googleGisSignIn(loginHint?: string): Promise<{
     throw new Error('oAuthClientId belum dikonfigurasi pada proyek ini.');
   }
 
-  await ensureGisScriptLoaded();
+  // Only await if GIS script isn't ready yet; otherwise preserve synchronous user click gesture
+  if (!isGisReady()) {
+    await ensureGisScriptLoaded();
+  }
 
   const token = await new Promise<string>((resolve, reject) => {
     try {
@@ -315,6 +343,19 @@ export const googleSignIn = async (
   profile: AuthProfile;
   accessToken: string;
 }> => {
+  // On external hosting (e.g. *.vercel.app, custom domains) not pre-authorized in Firebase Auth,
+  // skip Firebase signInWithPopup so we don't lose the browser's user-click gesture before opening GIS popup.
+  if (!isFirebasePopupLikelyAuthorizedDomain()) {
+    try {
+      isSigningIn = true;
+      return await googleGisSignIn(loginHint);
+    } catch (gisErr) {
+      throw new Error(mapAuthErrorToIndonesian(gisErr));
+    } finally {
+      isSigningIn = false;
+    }
+  }
+
   try {
     isSigningIn = true;
     const provider = createGoogleProvider(loginHint);
@@ -353,7 +394,13 @@ export const googleSignIn = async (
       try {
         return await googleGisSignIn(loginHint);
       } catch (gisErr) {
-        throw new Error(mapAuthErrorToIndonesian(gisErr));
+        const msg = mapAuthErrorToIndonesian(gisErr);
+        if (msg.includes('diblokir oleh browser')) {
+          throw new Error(
+            'Popup login diblokir setelah percobaan ulang. Silakan izinkan popup untuk situs ini lalu klik tombol "Masuk Alternatif (Google OAuth)" langsung.'
+          );
+        }
+        throw new Error(msg);
       }
     }
 
